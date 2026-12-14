@@ -1,0 +1,21 @@
+{
+  "name": "video-lab-api",
+  "version": "1.0.0",
+  "private": true,
+  "description": "VideoLab API — free CORS proxy + video resolve endpoint (Cloudflare Worker)",
+  "license": "MIT",
+  "main": "src/index.ts",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node tests/test-v1.mjs"
+  },
+  "dependencies": {
+    "hono": "^4.5.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20240529.0",
+    "typescript": "^5.4.0",
+    "wrangler": "^4.158.0"
+  }
+}

@@ -1,0 +1,15 @@
+name = "video-lab-api"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+# VideoLab API v1.0.0 — own worker, own infra, free tier, open source.
+# Secrets (set with `wrangler secret put <NAME>`):
+#   UPSTREAM_URL     — cobalt-class resolve API base (e.g. your self-hosted cobalt)
+#   UPSTREAM_API_KEY — its API key/JWT (stays server-side, never sent to browsers)
+#   API_KEYS         — optional comma-separated X-API-Key list; empty = open access
+
+[vars]
+ENVIRONMENT = "production"
+API_VERSION = "v1"
+DISPLAY_TIMEZONE = "Africa/Lagos"
