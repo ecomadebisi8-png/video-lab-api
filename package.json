@@ -1,8 +1,8 @@
 {
   "name": "video-lab-api",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "VideoLab API — free CORS proxy + video resolve endpoint (Cloudflare Worker)",
+  "description": "VideoLab API — free CORS proxy + provider-routed video resolver (Cloudflare Worker)",
   "license": "MIT",
   "main": "src/index.ts",
   "scripts": {

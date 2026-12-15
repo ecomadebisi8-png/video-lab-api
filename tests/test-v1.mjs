@@ -1,4 +1,6 @@
-/* VideoLab API v1.0.0 — live tests (per project rule: all suites in one file, grows per release) */
+/* VideoLab API v1.1.0 — live tests (per project rule: all suites in one file, grows per release)
+   Note: the provider-path tests spend real credits upstream (about 14 per full run:
+   TikTok resolve 1.5, YouTube info 2, YouTube create 10, plus free checks). */
 const BASE = "https://video-lab-api.ecomadebisi8-94e.workers.dev";
 let pass = 0, fail = 0;
 const ok = (name, cond, detail = "") => {
@@ -10,15 +12,17 @@ const ok = (name, cond, detail = "") => {
 {
   const r = await fetch(BASE + "/api/v1/health");
   const j = await r.json();
-  ok("health 200 + ok", r.status === 200 && j.status === "ok", `v${j.version} upstream=${j.resolve_upstream} auth=${j.auth_required}`);
+  ok("health 200 + ok", r.status === 200 && j.status === "ok", `v${j.version}`);
   ok("health CORS header", (r.headers.get("Access-Control-Allow-Origin") || "") === "*");
+  ok("health reports v1.1.0", j.version === "1.1.0");
+  ok("health shows all 3 providers configured", j.providers?.saveapi && j.providers?.interapi && j.providers?.saverapi, JSON.stringify(j.providers));
 }
 
 // 2. root info
 {
   const r = await fetch(BASE + "/");
   const j = await r.json();
-  ok("root service info", r.status === 200 && j.service === "VideoLab API" && !!j.endpoints.proxy);
+  ok("root service info", r.status === 200 && j.service === "VideoLab API" && !!j.endpoints.resolve && !!j.endpoints.create);
 }
 
 // 3. proxy a real video (server-side fetch bypasses browser CORS)
@@ -39,18 +43,60 @@ const ok = (name, cond, detail = "") => {
   ok("proxy Range 206", r.status === 206, `status=${r.status} cr=${r.headers.get("content-range")}`);
 }
 
-// 5. resolve without upstream → clean 503 (expected until UPSTREAM_URL is set)
+// 5. provider router: TikTok resolve via saveapi.org (1.5 credits)
 {
   const r = await fetch(BASE + "/api/v1/resolve", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ url: "https://www.youtube.com/watch?v=d3AW4fuFVQU" }),
+    body: JSON.stringify({ url: "https://www.tiktok.com/@zachking/video/6768504823336815877" }),
   });
   const j = await r.json();
-  ok("resolve clean 503 without upstream", r.status === 503 && /upstream/i.test(j.error || ""), j.error?.slice(0, 50));
+  ok("resolve tiktok 200", r.status === 200 && j.status === "success", `source=${j.source}`);
+  ok("resolve tiktok source=saveapi.org", j.source === "saveapi.org");
+  ok("resolve tiktok has direct formats", Array.isArray(j.formats) && j.formats.length > 0 && !!j.formats[0].url, `${j.formats?.length} formats`);
+  ok("resolve tiktok top-level url for download", typeof j.url === "string" && j.url.startsWith("http"));
+  ok("resolve tiktok title present", !!j.title);
 }
 
-// 6. resolve input validation
+// 6. provider router: YouTube resolve -> quality picker (2 credits)
+{
+  const r = await fetch(BASE + "/api/v1/resolve", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: "https://youtu.be/dQw4w9WgXcQ" }),
+  });
+  const j = await r.json();
+  ok("resolve youtube 200", r.status === 200 && j.status === "success", `source=${j.source}`);
+  ok("resolve youtube needsCreate (picker flow)", j.needsCreate === true);
+  ok("resolve youtube quality picker", (j.formats || []).some((f) => f.tag === "720p" && f.kind === "video"), j.formats?.map((f) => f.tag).join(","));
+  ok("resolve youtube audio options", (j.formats || []).some((f) => f.kind === "audio" && /mp3/.test(f.tag)));
+  ok("resolve youtube sizes are bytes (not MB-squared)", (j.formats || []).every((f) => f.size == null || (f.size > 1000 && f.size < 2e9)), j.formats?.[0]?.size);
+}
+
+// 7. youtube create: build 144p rendition, get signed tunnel link (10 credits)
+let tunnel = "";
+{
+  const r = await fetch(BASE + "/api/v1/create", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: "https://youtu.be/dQw4w9WgXcQ", quality: "144p" }),
+  });
+  const j = await r.json();
+  tunnel = j.url || "";
+  ok("create youtube 144p 200", r.status === 200 && j.status === "success", j.filename || j.error);
+  ok("create returns tunnel url", typeof j.url === "string" && j.url.startsWith("http"), j.url?.slice(0, 40));
+  ok("create returns filename + size", !!j.filename && (j.file_size ?? 0) > 0, j.file_size_str);
+}
+
+// 8. the browser download path: tunnel link streams through the CORS proxy
+if (tunnel) {
+  const r = await fetch(BASE + "/api/v1/proxy?url=" + encodeURIComponent(tunnel));
+  const buf = new Uint8Array(await r.arrayBuffer());
+  ok("proxy streams the created rendition", r.status === 200 && buf.length > 100000, `${(buf.length / 1024).toFixed(0)} KB ${r.headers.get("content-type")}`);
+  ok("proxy rendition is real mp4 bytes", buf[4] === 0x66 && buf[5] === 0x74 && buf[6] === 0x79 && buf[7] === 0x70, "ftyp box");
+}
+
+// 9. router validation paths (no credits spent)
 {
   const r = await fetch(BASE + "/api/v1/resolve", {
     method: "POST",
@@ -58,24 +104,42 @@ const ok = (name, cond, detail = "") => {
     body: JSON.stringify({ url: "not-a-url" }),
   });
   ok("resolve rejects bad url", r.status === 400);
+
+  const r2 = await fetch(BASE + "/api/v1/resolve", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: "https://example.com/some/video.mp4" }),
+  });
+  ok("resolve rejects unsupported platform", r2.status === 400, (await r2.json()).error?.slice(0, 40));
+
+  const r3 = await fetch(BASE + "/api/v1/resolve?url=" + encodeURIComponent("https://example.com/x.mp4"));
+  ok("resolve GET alias validates too", r3.status === 400);
+
+  const r4 = await fetch(BASE + "/api/v1/create", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: "https://www.tiktok.com/@zachking/video/6768504823336815877" }),
+  });
+  ok("create rejects non-youtube links", r4.status === 400);
+
+  const r5 = await fetch(BASE + "/api/v1/create", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  ok("create rejects missing url", r5.status === 400);
 }
 
-// 7. CORS preflight
+// 10. CORS preflight + 404 + missing proxy param
 {
   const r = await fetch(BASE + "/api/v1/proxy", { method: "OPTIONS" });
   ok("OPTIONS preflight 204", r.status === 204 && !!r.headers.get("Access-Control-Allow-Headers"));
-}
 
-// 8. 404 route
-{
-  const r = await fetch(BASE + "/api/v1/nope");
-  ok("unknown route 404 json", r.status === 404);
-}
+  const r2 = await fetch(BASE + "/api/v1/nope");
+  ok("unknown route 404 json", r2.status === 404);
 
-// 9. proxy missing param
-{
-  const r = await fetch(BASE + "/api/v1/proxy");
-  ok("proxy missing url → 400", r.status === 400);
+  const r3 = await fetch(BASE + "/api/v1/proxy");
+  ok("proxy missing url → 400", r3.status === 400);
 }
 
 console.log(`\n${pass}/${pass + fail} tests passed`);

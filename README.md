@@ -11,22 +11,55 @@ Built by Temiloluwa. Hono + TypeScript on Cloudflare Workers. Stateless, zero pa
 
 `https://video-lab-api.ecomadebisi8-94e.workers.dev`
 
-## Endpoints
+## Endpoints (v1.1.0)
 
 | Route | Method | Purpose |
 |---|---|---|
 | `/` | GET | Service info |
-| `/api/v1/health` | GET | Health + capabilities (`resolve_upstream`, `auth_required`) |
+| `/api/v1/health` | GET | Health + configured providers |
 | `/api/v1/proxy?url=<url>` | GET | CORS-safe streaming proxy (headers + Range forwarded) |
-| `/api/v1/resolve` | POST | `{url, videoQuality?, downloadMode?, audioFormat?}` → forwards to the configured upstream, returns its JSON |
+| `/api/v1/resolve` | POST or GET | `{url}` → provider router: detects the platform, resolves it, returns one normalized shape (title, thumbnail, duration, `formats` picker, `needsCreate` for YouTube) |
+| `/api/v1/create` | POST | `{url, quality}` → builds one YouTube rendition (saveapi.org), returns a signed tunnel link + filename |
+
+`resolve` response shape (normalized, all providers):
+
+```json
+{
+  "status": "success",
+  "source": "saveapi.org",
+  "platform": "tiktok",
+  "title": "...", "author": "...", "thumbnail": "...", "duration": 18,
+  "needsCreate": false,
+  "formats": [{ "tag": "No watermark", "note": "4.19 MB", "kind": "video", "url": "https://..." }],
+  "url": "https://... (first direct video URL, null when needsCreate)"
+}
+```
+
+YouTube `resolve` returns a quality picker (`tag`: 144p…1080p, `Audio (mp3)`, with byte sizes) plus `needsCreate: true`; the page then calls `/create` and downloads the signed link through `/proxy`.
+
+## Providers (v1.1.0)
+
+The router tries providers in order and fails over automatically on 401/402/403/429/5xx/network errors. Content errors (private, deleted, unsupported) return immediately without wasting fallback attempts.
+
+| Order | YouTube path | Other platforms path | Key variable |
+|---|---|---|---|
+| 1 | saveapi.org `/v1/youtube/info` (2 credits) + `/v1/youtube/create` on download (10 credits) | saveapi.org `/v1/download` or `/v1/{platform}` (1.5 credits) | `SAVEAPI_KEY` |
+| 2 | InterAPI `/api/v1/youtube` (15 credits) | InterAPI `/api/v1/{platform}` (from 5 credits) | `INTERAPI_KEY` |
+| 3 | SaverAPI all-in-one (2 credits) | SaverAPI all-in-one (2 credits) | `SAVERAPI_KEY` |
+| legacy | self-hosted cobalt-class upstream wins when configured (self-hosters) | same | `UPSTREAM_URL` + `UPSTREAM_API_KEY` |
 
 ## Configuration
 
 | Var | Required | Notes |
 |---|---|---|
-| `UPSTREAM_URL` | for `/resolve` | Base URL of a cobalt-class API (e.g. your self-hosted cobalt instance) |
+| `SAVEAPI_KEY` | recommended | saveapi.org bearer key (free 1,000 credits, never expire; 15 platforms) |
+| `INTERAPI_KEY` | recommended | InterAPI `X-API-Key` (free 1,000 credits, never expire) |
+| `SAVERAPI_KEY` | optional | SaverAPI `x-api-key` (third fallback) |
+| `UPSTREAM_URL` | legacy | Base URL of a cobalt-class API; when set it takes over `/resolve` (old v1 behavior) |
 | `UPSTREAM_API_KEY` | depends on upstream | Sent as `Authorization: Api-Key <key>`; stays server-side |
 | `API_KEYS` | optional | Comma-separated `X-API-Key` list. **Empty = open access** (default) |
+
+All provider keys stay server-side as worker secrets — they are never sent to browsers (that is also what saveapi.org's own docs require).
 
 Set secrets with:
 
@@ -38,11 +71,12 @@ npx wrangler secret put API_KEYS   # optional
 
 ## Frontend wiring
 
-VideoLab's `js/shared.js` already points here (`DEFAULT_API`). Cross-origin links are automatically rewritten to `/api/v1/proxy?url=...` for fetching, metadata probing and downloads.
+VideoLab's `js/shared.js` already points here (`DEFAULT_API`). `VL.api.resolve(url)` handles the whole picker; `VL.api.create(url, quality)` builds YouTube renditions. Cross-origin links are automatically rewritten to `/api/v1/proxy?url=...` for fetching, metadata probing and downloads.
 
-## Limits (v1)
+## Limits (v1.1)
 
-- Rate limits are per-isolate in-memory (resets on deploy): **120 req/min for proxy, 30/min for resolve**, per IP
+- Rate limits are per-isolate in-memory (resets on deploy): **120/min proxy, 30/min resolve, 20/min create**, per IP
+- Upstream plan limits apply per key (e.g. saveapi.org free = 10 req/min; the router fails over to the next provider on 429)
 - No persistence — usage logging lands in v2 (planned: optional D1 counters + per-key quotas)
 
 ## Local dev
