@@ -130,7 +130,17 @@ if (tunnel) {
   ok("create rejects missing url", r5.status === 400);
 }
 
-// 10. CORS preflight + 404 + missing proxy param
+// 10. HEAD probe through the proxy (size check must not stream the body)
+{
+  const url = encodeURIComponent("https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/360/Big_Buck_Bunny_360_10s_1MB.mp4");
+  const t0 = Date.now();
+  const r = await fetch(BASE + "/api/v1/proxy?url=" + url, { method: "HEAD" });
+  const dt = Date.now() - t0;
+  ok("proxy HEAD 200 + content-length", r.status === 200 && parseInt(r.headers.get("content-length") || "0", 10) > 100000, `${r.headers.get("content-length")} bytes in ${dt}ms`);
+  ok("proxy HEAD CORS header", (r.headers.get("Access-Control-Allow-Origin") || "") === "*");
+}
+
+// 11. CORS preflight + 404 + missing proxy param
 {
   const r = await fetch(BASE + "/api/v1/proxy", { method: "OPTIONS" });
   ok("OPTIONS preflight 204", r.status === 204 && !!r.headers.get("Access-Control-Allow-Headers"));

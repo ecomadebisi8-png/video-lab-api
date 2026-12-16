@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.1.1] — 2026-12-16
+
+- `HEAD /api/v1/proxy?url=` — real HEAD passthrough, so the frontend's size probe reads content-length without the worker downloading the whole file (the GET route was silently serving HEADs with a full body: a 1GB probe cost 1GB of egress)
+- `tests/test-v1.mjs` — 35 live checks (added proxy HEAD contract tests)
+
 ## [1.1.0] — 2026-12-15
 
 Provider router: every engine now resolves through keyed providers instead of dead public APIs.

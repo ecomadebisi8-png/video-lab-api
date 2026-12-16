@@ -390,6 +390,28 @@ app.get("/api/v1/proxy", async (c) => {
   return proxyFetch(target, c.req.raw);
 });
 
+// Proxy: HEAD with ?url= (size probe — forwards a real HEAD so no body is streamed)
+app.on("HEAD", "/api/v1/proxy", async (c: any) => {
+  if (!authorized(c)) return unauthorized();
+  const ip = c.req.header("CF-Connecting-IP") || "0.0.0.0";
+  if (!rateLimit(ip, 120, 60)) return jsonError("Rate limit exceeded (120/min)", 429);
+  const target = new URL(c.req.url).searchParams.get("url") || "";
+  if (!target) return jsonError("Missing ?url= parameter", 400);
+  let url: URL;
+  try { url = new URL(target); } catch { return jsonError("Invalid URL", 400); }
+  if (!/^https?:$/.test(url.protocol)) return jsonError("Only http/https URLs", 400);
+  try {
+    const upstream = await fetch(url.toString(), { method: "HEAD", headers: { "User-Agent": UA } });
+    const headers = new Headers();
+    for (const [k, v] of upstream.headers) headers.set(k, v);
+    for (const [k, v] of Object.entries(CORS_HEADERS)) headers.set(k, v);
+    headers.delete("content-encoding");
+    return new Response(null, { status: upstream.status, headers });
+  } catch (e: any) {
+    return jsonError(`Upstream HEAD failed: ${e?.message || "unknown"}`, 502);
+  }
+});
+
 // Unified resolve: accepts POST {url} (frontend) or GET ?url= (curl/testing)
 async function resolveHandler(c: any) {
   if (!authorized(c)) return unauthorized();
