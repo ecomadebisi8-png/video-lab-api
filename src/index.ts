@@ -1,19 +1,25 @@
-/* VideoLab API v1.1.0 — Cloudflare Worker (Hono + TypeScript)
+/* VideoLab API v1.2.0 — Cloudflare Worker (Hono + TypeScript)
    Free CORS proxy + provider-routed video resolver for the VideoLab downloader.
    Stateless, zero paid dependencies. Open-source ready.
 
-   v1.1.0 architecture:
+   v1.2.0 architecture:
      POST /api/v1/resolve  {url}  -> provider chain picks the platform, normalizes to one JSON shape
-       YouTube:  saveapi.org /v1/youtube/info (picker, needsCreate) -> InterAPI -> SaverAPI
-       Other:    saveapi.org /v1/download (direct urls) -> InterAPI -> SaverAPI
-       Legacy:   UPSTREAM_URL cobalt-class upstream still wins when configured (self-hosters)
+       saveapi.org -> InterAPI -> SaverAPI (auto failover); self-hosted cobalt via UPSTREAM_URL wins when set
      POST /api/v1/create   {url, quality} -> builds one YouTube rendition (saveapi tunnel link)
-   Providers fall back automatically on 401/402/403/429/5xx/network failures. */
+     GET  /api/v1/stats             -> in-isolate counters (resolves, cache hits, credits est.)
+   v1.2.0 additions: resolve cache (Cache API, 30 min TTL — same URL costs zero credits),
+   private-target guard on the proxy, caller secrets never forwarded, per-IP daily quota. */
 import { Hono } from "hono";
 
 const app = new Hono();
-const VERSION = "1.1.0";
-const STARTED = new Date().toISOString();
+const VERSION = "1.2.0";
+// Workers freezes the clock during module evaluation (top-level Date.now() == 0),
+// so the boot timestamp is captured lazily on the first request instead.
+let startedMs = 0;
+function uptimeSeconds(): number {
+  if (!startedMs) startedMs = Date.now();
+  return Math.floor((Date.now() - startedMs) / 1000);
+}
 
 // ---- CORS: this API exists to be called from browsers on any origin ----
 const CORS_HEADERS: Record<string, string> = {
@@ -62,10 +68,29 @@ const PROXY_HOP_BY_HOP = new Set([
   "te", "trailer", "transfer-encoding", "upgrade", "host",
 ]);
 
+// caller secrets + identity headers must NEVER travel to third-party hosts
+const PROXY_STRIP_HEADERS = new Set([
+  "x-api-key", "authorization", "cookie", "cookie2", "proxy-authorization",
+  "cf-connecting-ip", "cf-ray", "cf-ipcountry", "cf-worker",
+]);
+
+// private / link-local / loopback targets: the proxy exists for public video hosts only
+function isBlockedTarget(url: URL): boolean {
+  const h = url.hostname.toLowerCase();
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local")) return true;
+  if (h === "0.0.0.0" || h === "::1" || h === "[::1]") return true;
+  if (/^169\.254\./.test(h) || /^127\./.test(h) || /^10\./.test(h) || /^192\.168\./.test(h)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(h)) return true;
+  if (/^0\./.test(h) || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(h)) return true; // CGNAT
+  if (/^f[cd][0-9a-f]{2}:/i.test(h)) return true; // IPv6 ULA
+  return false;
+}
+
 async function proxyFetch(target: string, req: Request): Promise<Response> {
   let url: URL;
   try { url = new URL(target); } catch { return jsonError("Invalid URL", 400); }
   if (!/^https?:$/.test(url.protocol)) return jsonError("Only http/https URLs", 400);
+  if (isBlockedTarget(url)) return jsonError("Forbidden: the proxy only fetches public hosts (no private, loopback or link-local addresses)", 403);
 
   const forward = new Request(url.toString(), {
     method: "GET",
@@ -73,6 +98,7 @@ async function proxyFetch(target: string, req: Request): Promise<Response> {
   });
   forward.headers.delete("host");
   for (const h of PROXY_HOP_BY_HOP) forward.headers.delete(h);
+  for (const h of PROXY_STRIP_HEADERS) forward.headers.delete(h);
 
   const upstream = await fetch(forward, { redirect: "follow" });
   const headers = new Headers(upstream.headers);
@@ -173,11 +199,6 @@ async function apiGet(url: string, headers: Record<string, string>): Promise<{ s
 function mb(n: unknown): number | null {
   const v = typeof n === "number" ? n : parseFloat(String(n));
   return isFinite(v) && v > 0 ? Math.round(v * 1024 * 1024) : null;
-}
-
-function sanitizeFilename(name: string, ext: string): string {
-  const base = (name || "video").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 80);
-  return /\.\w{2,5}$/.test(base) ? base : base + ext;
 }
 
 // ---------- provider 1: saveapi.org ----------
@@ -369,7 +390,7 @@ app.get("/api/v1/health", (c: any) =>
     status: "ok",
     service: "video-lab-api",
     version: VERSION,
-    uptime_since: STARTED,
+    uptime_seconds: uptimeSeconds(),
     providers: {
       saveapi: !!(c.env.SAVEAPI_KEY && String(c.env.SAVEAPI_KEY).trim()),
       interapi: !!(c.env.INTERAPI_KEY && String(c.env.INTERAPI_KEY).trim()),
@@ -400,6 +421,7 @@ app.on("HEAD", "/api/v1/proxy", async (c: any) => {
   let url: URL;
   try { url = new URL(target); } catch { return jsonError("Invalid URL", 400); }
   if (!/^https?:$/.test(url.protocol)) return jsonError("Only http/https URLs", 400);
+  if (isBlockedTarget(url)) return jsonError("Forbidden: the proxy only fetches public hosts (no private, loopback or link-local addresses)", 403);
   try {
     const upstream = await fetch(url.toString(), { method: "HEAD", headers: { "User-Agent": UA } });
     const headers = new Headers();
@@ -412,11 +434,40 @@ app.on("HEAD", "/api/v1/proxy", async (c: any) => {
   }
 });
 
+// ---- in-isolate counters (resets on deploy; D1 persistence is a later release) ----
+const stats = {
+  resolves: 0, creates: 0, cacheHits: 0, cacheMisses: 0,
+  byProvider: {} as Record<string, number>, creditsEstimate: 0,
+};
+
+// ---- per-IP daily quota: a viral minute must not drain the provider key overnight ----
+const daily = new Map<string, { count: number; day: string }>();
+function dailyQuota(ip: string, cap: number): { allowed: boolean; left: number } {
+  const day = new Date().toISOString().slice(0, 10);
+  const rec = daily.get(ip);
+  if (!rec || rec.day !== day) {
+    daily.set(ip, { count: 1, day });
+    return { allowed: true, left: cap - 1 };
+  }
+  rec.count += 1;
+  return { allowed: rec.count <= cap, left: Math.max(0, cap - rec.count) };
+}
+
+// ---- resolve cache: same URL inside the TTL costs ZERO provider credits ----
+const RESOLVE_CACHE_TTL = 1800; // 30 minutes
+function cacheKeyFor(url: string): Request {
+  return new Request("https://cache.videolab/resolve/" + encodeURIComponent(url), { method: "GET" });
+}
+
 // Unified resolve: accepts POST {url} (frontend) or GET ?url= (curl/testing)
 async function resolveHandler(c: any) {
   if (!authorized(c)) return unauthorized();
   const ip = c.req.header("CF-Connecting-IP") || "0.0.0.0";
   if (!rateLimit(ip, 30, 60)) return jsonError("Rate limit exceeded (30/min)", 429);
+  const quota = dailyQuota(ip, 200); // generous for real use, stops runaway spam
+  if (!quota.allowed) {
+    return jsonError("Daily resolve quota exceeded for this network (200/day). Try again tomorrow.", 429, { quota_left: 0 });
+  }
 
   let url = "";
   if (c.req.method === "POST") {
@@ -428,23 +479,58 @@ async function resolveHandler(c: any) {
   }
   if (!/^https?:\/\//i.test(url)) return jsonError("Missing or invalid `url` (http/https link)", 400);
 
-  // legacy path: self-hosted cobalt-class upstream wins when configured
+  // legacy path: self-hosted cobalt-class upstream wins when configured (never cached)
   if ((c.env.UPSTREAM_URL || "").trim()) {
+    stats.resolves += 1;
     return resolveCobalt(url, c);
   }
 
   const platform = detectPlatform(url);
   if (!platform) return jsonError("Unsupported link. Known platforms: YouTube, TikTok, Instagram, Facebook, X, Pinterest, Likee, Snapchat, Threads, VK, OK, RuTube, 9GAG, Reddit, Twitch.", 400);
 
-  const chain: Array<() => Promise<Resolved>> =
-    platform === "youtube"
-      ? [() => resolveSaveapi(url, platform, c.env), () => resolveInterapi(url, platform, c.env), () => resolveSaverapi(url, platform, c.env)]
-      : [() => resolveSaveapi(url, platform, c.env), () => resolveInterapi(url, platform, c.env), () => resolveSaverapi(url, platform, c.env)];
+  // credit saver: a fresh cached answer skips the provider chain entirely
+  const key = cacheKeyFor(url);
+  try {
+    const hit = await caches.default.match(key);
+    if (hit) {
+      stats.resolves += 1;
+      stats.cacheHits += 1;
+      const body = await hit.text();
+      return new Response(body, {
+        status: 200,
+        headers: { "Content-Type": "application/json", "X-VL-Cache": "hit", ...CORS_HEADERS },
+      });
+    }
+  } catch { /* cache unavailable — fall through to a live resolve */ }
+  stats.cacheMisses += 1;
+
+  const chain: Array<() => Promise<Resolved>> = [
+    () => resolveSaveapi(url, platform, c.env),
+    () => resolveInterapi(url, platform, c.env),
+    () => resolveSaverapi(url, platform, c.env),
+  ];
 
   const attempts: string[] = [];
   for (const step of chain) {
     try {
-      return c.json(await step());
+      const resolved = await step();
+      stats.resolves += 1;
+      stats.byProvider[resolved.source] = (stats.byProvider[resolved.source] || 0) + 1;
+      // youtube picker is free upstream; a direct resolve is the priced call
+      if (resolved.source === "saveapi.org") stats.creditsEstimate += platform === "youtube" ? 2 : 1.5;
+      else if (resolved.source === "interapi.dev") stats.creditsEstimate += platform === "youtube" ? 15 : 5;
+      else stats.creditsEstimate += 2;
+      const payload = { ...resolved, cached: false };
+      const response = c.json(payload);
+      // store it for the next caller (never cache failures or incomplete answers)
+      try {
+        const toCache = new Response(JSON.stringify({ ...resolved, cached: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${RESOLVE_CACHE_TTL}` },
+        });
+        await caches.default.put(key, toCache);
+      } catch { /* cache full/disabled — fine, it is an optimization */ }
+      return response;
     } catch (e: any) {
       if (e instanceof ProviderError) {
         attempts.push(`${e.message}${e.retryable ? "" : " [not retried]"}`);
@@ -458,6 +544,17 @@ async function resolveHandler(c: any) {
   }
   return jsonError(`All providers failed for this link. ${attempts.join(" | ")}`, 502);
 }
+
+app.get("/api/v1/stats", (c) =>
+  c.json({
+    status: "ok",
+    version: VERSION,
+    uptime_seconds: uptimeSeconds(),
+    note: "Counters live in one isolate and reset on deploy; D1 persistence lands in a later release.",
+    ...stats,
+    cache_ttl_seconds: RESOLVE_CACHE_TTL,
+  })
+);
 
 app.post("/api/v1/resolve", resolveHandler);
 app.get("/api/v1/resolve", resolveHandler);
@@ -482,6 +579,8 @@ app.post("/api/v1/create", async (c: any) => {
     `https://api.saveapi.org/v1/youtube/create?${new URLSearchParams({ url, quality })}`,
     { Authorization: `Bearer ${key}` }
   );
+  stats.creates += 1;
+  stats.creditsEstimate += 10; // youtube/create is 10 credits upstream
   if (r.status !== 200 || !r.json?.url) {
     return jsonError(`saveapi youtube/create failed: ${r.text.slice(0, 160)}`, r.status >= 400 && r.status < 600 ? r.status : 502);
   }

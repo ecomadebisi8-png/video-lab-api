@@ -18,8 +18,9 @@ Built by Temiloluwa. Hono + TypeScript on Cloudflare Workers. Stateless, zero pa
 | `/` | GET | Service info |
 | `/api/v1/health` | GET | Health + configured providers |
 | `/api/v1/proxy?url=<url>` | GET | CORS-safe streaming proxy (headers + Range forwarded) |
-| `/api/v1/resolve` | POST or GET | `{url}` → provider router: detects the platform, resolves it, returns one normalized shape (title, thumbnail, duration, `formats` picker, `needsCreate` for YouTube) |
+| `/api/v1/resolve` | POST or GET | `{url}` → provider router: detects the platform, resolves it, returns one normalized shape (title, thumbnail, duration, `formats` picker, `needsCreate` for YouTube). Cached 30 min: repeats carry `cached: true` and cost zero credits |
 | `/api/v1/create` | POST | `{url, quality}` → builds one YouTube rendition (saveapi.org), returns a signed tunnel link + filename |
+| `/api/v1/stats` | GET | Counters since the last deploy: resolves, creates, cache hits/misses, per-provider usage, estimated credit spend |
 
 `resolve` response shape (normalized, all providers):
 
@@ -76,6 +77,8 @@ VideoLab's `js/shared.js` already points here (`DEFAULT_API`). `VL.api.resolve(u
 ## Limits (v1.1)
 
 - Rate limits are per-isolate in-memory (resets on deploy): **120/min proxy, 30/min resolve, 20/min create**, per IP
+- Daily quota: 200 resolves/day per IP (a viral minute cannot drain the key)
+- Resolve results cached 30 min (Cache API, per-datacenter) — repeats cost zero credits
 - Upstream plan limits apply per key (e.g. saveapi.org free = 10 req/min; the router fails over to the next provider on 429)
 - No persistence — usage logging lands in v2 (planned: optional D1 counters + per-key quotas)
 

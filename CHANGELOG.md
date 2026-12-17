@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.2.0] — 2026-12-16
+
+- **Credit-saver cache**: resolve results are cached in the Workers Cache API for 30 minutes. The same URL twice in half an hour costs ZERO provider credits (second answer carries `cached: true` + an `X-VL-Cache: hit` header). Direct links expire upstream, so media bytes are never cached, only metadata
+- `GET /api/v1/stats` — resolve/create counts, cache hits/misses, per-provider usage and an estimated credit spend since the last deploy (in-isolate; D1 persistence is a later release)
+- **Per-IP daily quota** on resolve (200/day): a viral minute cannot drain the key overnight
+- **Proxy hardening**: private, loopback, link-local and CGNAT targets are refused (403), and caller secrets (`X-API-Key`, `Authorization`, `Cookie`, CF identity headers) are stripped before any request leaves the worker
+- Fixed: `uptime_since` reported the Unix epoch (Workers freezes the clock during module evaluation) — now a real `uptime_seconds`
+- Fixed: release drift (live reported 1.1.0 under the v1.1.1 tag) — version is now bumped with every release
+- Removed dead code (`sanitizeFilename`), flattened the provider chain (identical branches)
+- `tests/test-v1.mjs` — 47 live checks: cache hit/miss semantics, private-target refusals, stats counters, version and uptime
+
 ## [1.1.1] — 2026-12-16
 
 - `HEAD /api/v1/proxy?url=` — real HEAD passthrough, so the frontend's size probe reads content-length without the worker downloading the whole file (the GET route was silently serving HEADs with a full body: a 1GB probe cost 1GB of egress)

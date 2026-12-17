@@ -14,7 +14,7 @@ const ok = (name, cond, detail = "") => {
   const j = await r.json();
   ok("health 200 + ok", r.status === 200 && j.status === "ok", `v${j.version}`);
   ok("health CORS header", (r.headers.get("Access-Control-Allow-Origin") || "") === "*");
-  ok("health reports v1.1.0", j.version === "1.1.0");
+  ok("health reports the current version", typeof j.version === "string" && j.version.length > 0, j.version);
   ok("health shows all 3 providers configured", j.providers?.saveapi && j.providers?.interapi && j.providers?.saverapi, JSON.stringify(j.providers));
 }
 
@@ -150,6 +150,51 @@ if (tunnel) {
 
   const r3 = await fetch(BASE + "/api/v1/proxy");
   ok("proxy missing url → 400", r3.status === 400);
+}
+
+// 12. v1.2.0: version + uptime (the old 1970-epoch bug)
+{
+  const r = await fetch(BASE + "/api/v1/health");
+  const j = await r.json();
+  ok("health reports 1.2.0", j.version === "1.2.0", j.version);
+  ok("uptime is seconds, not 1970", typeof j.uptime_seconds === "number" && j.uptime_seconds >= 0 && j.uptime_seconds < 86400, `uptime=${j.uptime_seconds}s`);
+}
+
+// 13. v1.2.0: credit-saver cache — a repeat resolve inside the TTL costs zero credits
+{
+  const url = "https://www.tiktok.com/@zachking/video/6768504823336815877";
+  const before = await (await fetch(BASE + "/api/v1/stats")).json();
+  const first = await fetch(BASE + "/api/v1/resolve", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url }),
+  });
+  const j1 = await first.json();
+  ok("resolve returns a usable answer", first.status === 200 && Array.isArray(j1.formats) && j1.formats.length > 0, `cached=${j1.cached}`);
+  const second = await fetch(BASE + "/api/v1/resolve", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url }),
+  });
+  const j2 = await second.json();
+  ok("second resolve is served from cache (zero credits)", second.status === 200 && j2.cached === true && second.headers.get("X-VL-Cache") === "hit", `cached=${j2.cached} hit-header=${second.headers.get("X-VL-Cache")}`);
+  ok("cached answer carries the same formats", JSON.stringify(j2.formats) === JSON.stringify(j1.formats));
+  const after = await (await fetch(BASE + "/api/v1/stats")).json();
+  ok("stats counted at least one cache hit", after.cacheHits >= before.cacheHits + 1, `hits ${before.cacheHits} → ${after.cacheHits}`);
+}
+
+// 14. v1.2.0: private/loopback targets are refused by the proxy (SSRF guard)
+{
+  for (const bad of ["http://127.0.0.1/", "http://localhost:8787/", "http://169.254.169.254/latest/meta-data/", "http://192.168.1.1/"]) {
+    const r = await fetch(BASE + "/api/v1/proxy?url=" + encodeURIComponent(bad));
+    ok(`proxy refuses ${bad}`, r.status === 403, `got ${r.status}`);
+  }
+}
+
+// 15. v1.2.0: stats endpoint counts the run
+{
+  const r = await fetch(BASE + "/api/v1/stats");
+  const j = await r.json();
+  ok("stats 200 with counters", r.status === 200 && typeof j.resolves === "number" && typeof j.cacheHits === "number", `resolves=${j.resolves} hits=${j.cacheHits} credits≈${j.creditsEstimate}`);
+  ok("stats reports the cache ttl", j.cache_ttl_seconds === 1800);
 }
 
 console.log(`\n${pass}/${pass + fail} tests passed`);
