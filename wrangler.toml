@@ -13,3 +13,18 @@ compatibility_flags = ["nodejs_compat"]
 ENVIRONMENT = "production"
 API_VERSION = "v1"
 DISPLAY_TIMEZONE = "Africa/Lagos"
+# credit monitor (daily cron): ping a webhook when the saveapi balance drops
+# below this many credits, or when a provider keeps failing. 0 = disabled.
+ALERT_CREDITS_MIN = "100"
+# ALERT_WEBHOOK_URL — set with `wrangler secret put ALERT_WEBHOOK_URL` (any URL that
+# accepts a POST; the worker sends {type, message, at, balance}).
+
+# durable counters + credit snapshots (D1, free tier)
+[[d1_databases]]
+binding = "video_lab_stats"
+database_name = "video-lab-stats"
+database_id = "5f1a96bc-415d-4c9e-a6dd-b384613985ef"
+
+# daily credit + failover check (08:00 UTC). Set the webhook above to get pinged.
+[triggers]
+crons = ["0 8 * * *"]

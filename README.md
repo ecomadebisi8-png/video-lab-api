@@ -20,7 +20,7 @@ Built by Temiloluwa. Hono + TypeScript on Cloudflare Workers. Stateless, zero pa
 | `/api/v1/proxy?url=<url>` | GET | CORS-safe streaming proxy (headers + Range forwarded) |
 | `/api/v1/resolve` | POST or GET | `{url}` → provider router: detects the platform, resolves it, returns one normalized shape (title, thumbnail, duration, `formats` picker, `needsCreate` for YouTube). Cached 30 min: repeats carry `cached: true` and cost zero credits |
 | `/api/v1/create` | POST | `{url, quality}` → builds one YouTube rendition (saveapi.org), returns a signed tunnel link + filename |
-| `/api/v1/stats` | GET | Counters since the last deploy: resolves, creates, cache hits/misses, per-provider usage, estimated credit spend |
+| `/api/v1/stats` | GET | Live in-isolate counters + 14 days of D1 rollups + the latest credit snapshot |
 
 `resolve` response shape (normalized, all providers):
 
@@ -74,11 +74,23 @@ npx wrangler secret put API_KEYS   # optional
 
 VideoLab's `js/shared.js` already points here (`DEFAULT_API`). `VL.api.resolve(url)` handles the whole picker; `VL.api.create(url, quality)` builds YouTube renditions. Cross-origin links are automatically rewritten to `/api/v1/proxy?url=...` for fetching, metadata probing and downloads.
 
-## Limits (v1.1)
+## Limits (v1.3)
 
-- Rate limits are per-isolate in-memory (resets on deploy): **120/min proxy, 30/min resolve, 20/min create**, per IP
-- Daily quota: 200 resolves/day per IP (a viral minute cannot drain the key)
+- Rate limits are per-isolate in-memory (resets on deploy), **per route family**: 120/min proxy, 30/min resolve, 20/min create+search+playlist, per IP
+- Daily quota: 200 resolves + 200 searches/day per IP (a viral minute cannot drain the key)
 - Resolve results cached 30 min (Cache API, per-datacenter) — repeats cost zero credits
+- Built renditions cached until their tunnel link expires — one build serves preview + download
+
+## Credit monitor (daily cron)
+
+The worker pings saveapi.org's free `/v1/me` + `/v1/usage` every day at 08:00 UTC, stores a snapshot in D1 (visible in `/api/v1/stats` as `credits`), and POSTs a JSON alert to `ALERT_WEBHOOK_URL` when the balance drops below `ALERT_CREDITS_MIN` (default 100) or a provider probe fails.
+
+```bash
+npx wrangler secret put ALERT_WEBHOOK_URL   # any URL that accepts a POST
+# payload: { type: "credits_low"|"provider_failing", message, balance, plan, requests_180d, probes, at }
+```
+
+Works with a Discord/Slack/Telegram webhook, or your own server's inbox (the Universal API Server webhook inbox works too).
 - Upstream plan limits apply per key (e.g. saveapi.org free = 10 req/min; the router fails over to the next provider on 429)
 - No persistence — usage logging lands in v2 (planned: optional D1 counters + per-key quotas)
 

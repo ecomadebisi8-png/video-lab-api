@@ -12,7 +12,7 @@
 import { Hono } from "hono";
 
 const app = new Hono();
-const VERSION = "1.2.0";
+const VERSION = "1.3.0";
 // Workers freezes the clock during module evaluation (top-level Date.now() == 0),
 // so the boot timestamp is captured lazily on the first request instead.
 let startedMs = 0;
@@ -49,13 +49,16 @@ function unauthorized() {
   );
 }
 
-// ---- tiny per-IP rate limiter (per-isolate memory; resets on deploy) ----
+// ---- per-IP rate limiter (per-isolate memory; resets on deploy) ----
+// Buckets are per route family: without the scope, the tightest route's limit
+// would throttle every other route sharing the same window.
 const hits = new Map<string, { count: number; reset: number }>();
-function rateLimit(ip: string, limit = 60, windowSec = 60): boolean {
+function rateLimit(ip: string, limit = 60, windowSec = 60, scope = "global"): boolean {
+  const key = ip + ":" + scope;
   const now = Math.floor(Date.now() / 1000);
-  const rec = hits.get(ip);
+  const rec = hits.get(key);
   if (!rec || now > rec.reset) {
-    hits.set(ip, { count: 1, reset: now + windowSec });
+    hits.set(key, { count: 1, reset: now + windowSec });
     return true;
   }
   rec.count += 1;
@@ -376,11 +379,14 @@ app.get("/", (c) =>
     version: VERSION,
     docs: "https://github.com/ecomadebisi8-png/video-lab-api",
     endpoints: {
-      health: "GET /api/v1/health — health + configured providers",
-      proxy: "GET /api/v1/proxy?url=<http(s) url> — CORS-safe streaming proxy (Range supported)",
-      resolve: "POST /api/v1/resolve {url} — provider-routed metadata: formats picker (+ needsCreate for YouTube)",
-      create: "POST /api/v1/create {url, quality} — builds one YouTube rendition (saveapi.org), returns a signed tunnel link",
-    },
+          health: "GET /api/v1/health — health + configured providers",
+          proxy: "GET /api/v1/proxy?url=<http(s) url> — CORS-safe streaming proxy (Range supported)",
+          resolve: "POST /api/v1/resolve {url, provider?} — provider-routed metadata: formats picker (+ needsCreate for YouTube). Cached 30 min: repeats carry `cached: true` and cost zero credits",
+          create: "POST /api/v1/create {url, quality} — builds one YouTube rendition (saveapi.org), returns a signed tunnel link + filename. Builds are cached until the link expires",
+          search: "POST /api/v1/search {q, filter?, limit?} — YouTube search (InterAPI): ids, titles, durations, thumbnails for multi-select downloads",
+          playlist: "POST /api/v1/playlist {url} — extracts the playlist id and tries the provider chain",
+          stats: "GET /api/v1/stats — in-isolate counters + 14 days of D1 rollups + the latest credit snapshot",
+      },
     note: "Open access unless API_KEYS is configured on the worker. Provider keys stay server-side.",
   })
 );
@@ -405,7 +411,7 @@ app.get("/api/v1/health", (c: any) =>
 app.get("/api/v1/proxy", async (c) => {
   if (!authorized(c)) return unauthorized();
   const ip = c.req.header("CF-Connecting-IP") || "0.0.0.0";
-  if (!rateLimit(ip, 120, 60)) return jsonError("Rate limit exceeded (120/min)", 429);
+  if (!rateLimit(ip, 120, 60, "proxy")) return jsonError("Rate limit exceeded (120/min)", 429);
   const target = new URL(c.req.url).searchParams.get("url") || "";
   if (!target) return jsonError("Missing ?url= parameter", 400);
   return proxyFetch(target, c.req.raw);
@@ -415,7 +421,7 @@ app.get("/api/v1/proxy", async (c) => {
 app.on("HEAD", "/api/v1/proxy", async (c: any) => {
   if (!authorized(c)) return unauthorized();
   const ip = c.req.header("CF-Connecting-IP") || "0.0.0.0";
-  if (!rateLimit(ip, 120, 60)) return jsonError("Rate limit exceeded (120/min)", 429);
+  if (!rateLimit(ip, 120, 60, "proxy")) return jsonError("Rate limit exceeded (120/min)", 429);
   const target = new URL(c.req.url).searchParams.get("url") || "";
   if (!target) return jsonError("Missing ?url= parameter", 400);
   let url: URL;
@@ -434,11 +440,83 @@ app.on("HEAD", "/api/v1/proxy", async (c: any) => {
   }
 });
 
-// ---- in-isolate counters (resets on deploy; D1 persistence is a later release) ----
+// ---- in-isolate counters (mirrored into D1 daily rollups) ----
 const stats = {
   resolves: 0, creates: 0, cacheHits: 0, cacheMisses: 0,
   byProvider: {} as Record<string, number>, creditsEstimate: 0,
 };
+
+// ---- durable rollups: one row per day in D1 (created lazily on first write) ----
+let statsTablesReady = false;
+async function ensureStatsTables(db: any) {
+  if (statsTablesReady || !db) return;
+  try {
+    await db.prepare(`CREATE TABLE IF NOT EXISTS daily_stats (
+      day TEXT PRIMARY KEY,
+      resolves INTEGER DEFAULT 0,
+      creates INTEGER DEFAULT 0,
+      cache_hits INTEGER DEFAULT 0,
+      credits_est REAL DEFAULT 0,
+      by_provider TEXT DEFAULT '{}'
+    )`).run();
+    await db.prepare(`CREATE TABLE IF NOT EXISTS credit_snapshots (
+      day TEXT PRIMARY KEY,
+      balance INTEGER,
+      plan TEXT,
+      requests_180d INTEGER,
+      billed INTEGER,
+      note TEXT
+    )`).run();
+    statsTablesReady = true;
+  } catch { /* D1 unavailable — in-memory stats still answer */ }
+}
+
+function todayKey(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+// bump a day's rollup in D1 (fire-and-forget via waitUntil)
+function recordStat(c: any, field: "resolves" | "creates" | "cache_hits", provider?: string, credits = 0) {
+  const db = c?.env?.video_lab_stats;
+  if (!db) return;
+  const col = field === "resolves" ? "resolves" : field === "creates" ? "creates" : "cache_hits";
+  const run = (async () => {
+    try {
+      await ensureStatsTables(db);
+      await db.prepare(
+        `INSERT INTO daily_stats (day, ${col}, credits_est, by_provider) VALUES (?, 1, ?, ?)
+         ON CONFLICT(day) DO UPDATE SET ${col} = ${col} + 1, credits_est = credits_est + ?`
+      ).bind(todayKey(), credits, provider ? JSON.stringify({ [provider]: 1 }) : "{}", credits).run();
+      if (provider) {
+        const row: any = await db.prepare("SELECT by_provider FROM daily_stats WHERE day = ?").bind(todayKey()).first();
+        const map = row?.by_provider ? JSON.parse(row.by_provider) : {};
+        map[provider] = (map[provider] || 0) + 1;
+        await db.prepare("UPDATE daily_stats SET by_provider = ? WHERE day = ?").bind(JSON.stringify(map), todayKey()).run();
+      }
+    } catch { /* counters are best-effort */ }
+  })();
+  try { c.executionCtx?.waitUntil?.(run); } catch { /* ctx-less calls (curl tests) just skip D1 */ }
+}
+
+// ---- build cache: a created tunnel link is reused until it expires ----
+async function buildCacheKey(url: string, quality: string): Promise<Request> {
+  return new Request("https://cache.videolab/build/" + encodeURIComponent(url) + "/" + encodeURIComponent(quality), { method: "GET" });
+}
+
+// ---- provider retry: transient 429/5xx gets a second and third chance ----
+async function withRetry<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
+  let lastErr: any;
+  for (let i = 0; i < attempts; i++) {
+    try { return await fn(); }
+    catch (e: any) {
+      lastErr = e;
+      const retryable = e instanceof ProviderError && e.retryable;
+      if (!retryable || i === attempts - 1) throw e;
+      await new Promise((r) => setTimeout(r, 1200 * (i + 1)));
+    }
+  }
+  throw lastErr;
+}
 
 // ---- per-IP daily quota: a viral minute must not drain the provider key overnight ----
 const daily = new Map<string, { count: number; day: string }>();
@@ -463,26 +541,30 @@ function cacheKeyFor(url: string): Request {
 async function resolveHandler(c: any) {
   if (!authorized(c)) return unauthorized();
   const ip = c.req.header("CF-Connecting-IP") || "0.0.0.0";
-  if (!rateLimit(ip, 30, 60)) return jsonError("Rate limit exceeded (30/min)", 429);
+  if (!rateLimit(ip, 30, 60, "resolve")) return jsonError("Rate limit exceeded (30/min)", 429);
   const quota = dailyQuota(ip, 200); // generous for real use, stops runaway spam
   if (!quota.allowed) {
-    return jsonError("Daily resolve quota exceeded for this network (200/day). Try again tomorrow.", 429, { quota_left: 0 });
+      return jsonError("Daily resolve quota exceeded for this network (200/day). Try again tomorrow.", 429, { quota_left: 0 });
   }
 
   let url = "";
+  let provider = "auto";
   if (c.req.method === "POST") {
-    let body: any;
-    try { body = await c.req.json(); } catch { return jsonError("Send JSON: { url }", 400); }
-    url = typeof body?.url === "string" ? body.url.trim() : "";
+      let body: any;
+      try { body = await c.req.json(); } catch { return jsonError("Send JSON: { url }", 400); }
+      url = typeof body?.url === "string" ? body.url.trim() : "";
+      if (typeof body?.provider === "string" && ["saveapi", "interapi", "saverapi"].includes(body.provider)) provider = body.provider;
   } else {
-    url = new URL(c.req.url).searchParams.get("url") || "";
+      url = new URL(c.req.url).searchParams.get("url") || "";
+      const p = new URL(c.req.url).searchParams.get("provider") || "auto";
+      if (["saveapi", "interapi", "saverapi"].includes(p)) provider = p;
   }
   if (!/^https?:\/\//i.test(url)) return jsonError("Missing or invalid `url` (http/https link)", 400);
 
   // legacy path: self-hosted cobalt-class upstream wins when configured (never cached)
   if ((c.env.UPSTREAM_URL || "").trim()) {
-    stats.resolves += 1;
-    return resolveCobalt(url, c);
+  stats.resolves += 1;
+  return resolveCobalt(url, c);
   }
 
   const platform = detectPlatform(url);
@@ -493,34 +575,38 @@ async function resolveHandler(c: any) {
   try {
     const hit = await caches.default.match(key);
     if (hit) {
-      stats.resolves += 1;
-      stats.cacheHits += 1;
-      const body = await hit.text();
+          stats.resolves += 1;
+          stats.cacheHits += 1;
+          recordStat(c, "cache_hits");
+          const body = await hit.text();
       return new Response(body, {
-        status: 200,
-        headers: { "Content-Type": "application/json", "X-VL-Cache": "hit", ...CORS_HEADERS },
+      status: 200,
+      headers: { "Content-Type": "application/json", "X-VL-Cache": "hit", ...CORS_HEADERS },
       });
     }
   } catch { /* cache unavailable — fall through to a live resolve */ }
   stats.cacheMisses += 1;
 
-  const chain: Array<() => Promise<Resolved>> = [
-    () => resolveSaveapi(url, platform, c.env),
-    () => resolveInterapi(url, platform, c.env),
-    () => resolveSaverapi(url, platform, c.env),
-  ];
+  const all: Record<string, () => Promise<Resolved>> = {
+      saveapi: () => resolveSaveapi(url, platform, c.env),
+      interapi: () => resolveInterapi(url, platform, c.env),
+      saverapi: () => resolveSaverapi(url, platform, c.env),
+  };
+  const chain: Array<() => Promise<Resolved>> = provider !== "auto"
+      ? [all[provider], ...Object.keys(all).filter((k) => k !== provider).map((k) => all[k])]
+      : [all.saveapi, all.interapi, all.saverapi];
 
   const attempts: string[] = [];
   for (const step of chain) {
-    try {
-      const resolved = await step();
-      stats.resolves += 1;
-      stats.byProvider[resolved.source] = (stats.byProvider[resolved.source] || 0) + 1;
-      // youtube picker is free upstream; a direct resolve is the priced call
-      if (resolved.source === "saveapi.org") stats.creditsEstimate += platform === "youtube" ? 2 : 1.5;
-      else if (resolved.source === "interapi.dev") stats.creditsEstimate += platform === "youtube" ? 15 : 5;
-      else stats.creditsEstimate += 2;
-      const payload = { ...resolved, cached: false };
+      try {
+        const resolved = await withRetry(step); // transient 429/5xx gets retried before failover
+        stats.resolves += 1;
+        stats.byProvider[resolved.source] = (stats.byProvider[resolved.source] || 0) + 1;
+        const creditCost = resolved.source === "saveapi.org" ? (platform === "youtube" ? 2 : 1.5)
+          : resolved.source === "interapi.dev" ? (platform === "youtube" ? 15 : 5) : 2;
+        stats.creditsEstimate += creditCost;
+        recordStat(c, "resolves", resolved.source, creditCost);
+        const payload = { ...resolved, cached: false };
       const response = c.json(payload);
       // store it for the next caller (never cache failures or incomplete answers)
       try {
@@ -531,7 +617,7 @@ async function resolveHandler(c: any) {
         await caches.default.put(key, toCache);
       } catch { /* cache full/disabled — fine, it is an optimization */ }
       return response;
-    } catch (e: any) {
+  } catch (e: any) {
       if (e instanceof ProviderError) {
         attempts.push(`${e.message}${e.retryable ? "" : " [not retried]"}`);
         if (!e.retryable) {
@@ -540,30 +626,49 @@ async function resolveHandler(c: any) {
       } else {
         attempts.push(`router: ${e?.message || "unknown"}`);
       }
-    }
+  }
   }
   return jsonError(`All providers failed for this link. ${attempts.join(" | ")}`, 502);
 }
 
-app.get("/api/v1/stats", (c) =>
-  c.json({
+app.get("/api/v1/stats", async (c: any) => {
+  let history: any[] = [];
+  let credits: any = null;
+  const db = c.env?.video_lab_stats;
+  if (db) {
+    try {
+      await ensureStatsTables(db);
+      const days: any = await db.prepare(
+        "SELECT day, resolves, creates, cache_hits, credits_est, by_provider FROM daily_stats ORDER BY day DESC LIMIT 14"
+      ).all();
+      history = (days?.results ?? []).map((r: any) => ({ ...r, by_provider: r.by_provider ? JSON.parse(r.by_provider) : {} }));
+      const snap: any = await db.prepare(
+        "SELECT day, balance, plan, requests_180d, billed, note FROM credit_snapshots ORDER BY day DESC LIMIT 1"
+      ).first();
+      if (snap) credits = { ...snap, probes: snap.note ? JSON.parse(snap.note) : null, note: undefined };
+    } catch { /* D1 empty or cold — in-memory counters still answer */ }
+  }
+  return c.json({
     status: "ok",
     version: VERSION,
     uptime_seconds: uptimeSeconds(),
-    note: "Counters live in one isolate and reset on deploy; D1 persistence lands in a later release.",
     ...stats,
     cache_ttl_seconds: RESOLVE_CACHE_TTL,
+    daily: history,
+    credits,
   })
-);
+});
 
 app.post("/api/v1/resolve", resolveHandler);
 app.get("/api/v1/resolve", resolveHandler);
 
 // Build one YouTube rendition (saveapi.org tunnel link). 10 credits per call upstream.
+// A build is reused from cache until the tunnel link expires, so preview + download
+// and quick retries cost one build, not one per click.
 app.post("/api/v1/create", async (c: any) => {
   if (!authorized(c)) return unauthorized();
   const ip = c.req.header("CF-Connecting-IP") || "0.0.0.0";
-  if (!rateLimit(ip, 20, 60)) return jsonError("Rate limit exceeded (20/min)", 429);
+  if (!rateLimit(ip, 20, 60, "write")) return jsonError("Rate limit exceeded (20/min)", 429);
 
   let body: any;
   try { body = await c.req.json(); } catch { return jsonError("Send JSON: { url, quality }", 400); }
@@ -575,17 +680,30 @@ app.post("/api/v1/create", async (c: any) => {
   if (!key) return jsonError("SAVEAPI_KEY is not configured on this worker (needed for /create)", 503);
   if (detectPlatform(url) !== "youtube") return jsonError("/create currently builds YouTube renditions only (quality picker from /resolve)", 400);
 
-  const r = await apiGet(
+  // build cache: reuse an unexpired tunnel link instead of re-buying the video
+  const bkey = await buildCacheKey(url, quality);
+  try {
+    const hit = await caches.default.match(bkey);
+    if (hit) {
+      const j: any = await hit.json();
+      if (j?.expires && j.expires > Math.floor(Date.now() / 1000)) {
+        return c.json({ ...j, cached: true });
+      }
+    }
+  } catch { /* cache miss — build it */ }
+
+  const r = await withRetry(() => apiGet(
     `https://api.saveapi.org/v1/youtube/create?${new URLSearchParams({ url, quality })}`,
     { Authorization: `Bearer ${key}` }
-  );
+  )).catch((e: any) => ({ status: e?.status ?? 502, json: null, text: String(e?.message ?? "upstream failed") }) as any);
   stats.creates += 1;
   stats.creditsEstimate += 10; // youtube/create is 10 credits upstream
+  recordStat(c, "creates", "saveapi.org", 10);
   if (r.status !== 200 || !r.json?.url) {
-    return jsonError(`saveapi youtube/create failed: ${r.text.slice(0, 160)}`, r.status >= 400 && r.status < 600 ? r.status : 502);
+    return jsonError(`saveapi youtube/create failed: ${String(r.text).slice(0, 160)}`, r.status >= 400 && r.status < 600 ? r.status : 502);
   }
   const j = r.json;
-  return c.json({
+  const payload = {
     status: "success",
     source: "saveapi.org",
     platform: "youtube",
@@ -597,9 +715,186 @@ app.post("/api/v1/create", async (c: any) => {
     file_size_str: j.file_size_str || null,
     expires: j.expires ?? null,
     title: j.title || null,
-  });
+    cached: false,
+  };
+  // cache the build until the tunnel link itself expires (min 60s)
+  if (j.expires) {
+    const ttl = Math.max(60, Math.min(3600, j.expires - Math.floor(Date.now() / 1000)));
+    try {
+      await caches.default.put(bkey, new Response(JSON.stringify({ ...payload, cached: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${ttl}` },
+      }));
+    } catch { /* cache full — fine */ }
+  }
+  return c.json(payload);
+});
+
+// ---- YouTube search (InterAPI): powers multi-select downloads ----
+app.all("/api/v1/search", async (c: any) => {
+  if (!authorized(c)) return unauthorized();
+  const ip = c.req.header("CF-Connecting-IP") || "0.0.0.0";
+  if (!rateLimit(ip, 20, 60, "write")) return jsonError("Rate limit exceeded (20/min)", 429);
+
+  let q = "", filter = "video", limit = 25;
+  if (c.req.method === "POST") {
+    let body: any;
+    try { body = await c.req.json(); } catch { return jsonError("Send JSON: { q, filter?, limit? }", 400); }
+    q = typeof body?.q === "string" ? body.q.trim() : "";
+    if (typeof body?.filter === "string") filter = body.filter.trim();
+    if (typeof body?.limit === "number") limit = Math.max(1, Math.min(99, Math.floor(body.limit)));
+  } else {
+    const u = new URL(c.req.url);
+    q = u.searchParams.get("q") || "";
+    filter = u.searchParams.get("filter") || "video";
+    limit = Math.max(1, Math.min(99, parseInt(u.searchParams.get("limit") || "25", 10) || 25));
+  }
+  if (!q) return jsonError("Missing `q` (search term)", 400); // validation never consumes quota
+  const quota = dailyQuota(ip, 200);
+  if (!quota.allowed) return jsonError("Daily search quota exceeded for this network (200/day).", 429);
+
+  const key = (c.env.INTERAPI_KEY || "").trim();
+  if (!key) return jsonError("INTERAPI_KEY is not configured on this worker (needed for /search)", 503);
+
+  const r = await withRetry(() => apiGet(
+    `https://api.interapi.dev/api/v1/youtube/search?${new URLSearchParams({ q, filter, limit: String(limit) })}`,
+    { "X-API-Key": key }
+  )).catch((e: any) => ({ status: e?.status ?? 502, json: null, text: String(e?.message ?? "search failed") }) as any);
+  if (r.status !== 200 || !r.json?.results) {
+    return jsonError(`search failed: ${String(r.text).slice(0, 160)}`, r.status >= 400 && r.status < 600 ? r.status : 502);
+  }
+  stats.resolves += 1;
+  stats.creditsEstimate += 6; // interapi search is 6 credits per successful response
+  recordStat(c, "resolves", "interapi.dev", 6);
+  const results = (r.json.results || []).map((x: any) => ({
+    id: x.id || null,
+    title: x.title || null,
+    url: x.url || null,
+    author: x.author || null,
+    duration: x.duration_sec ?? null,
+    thumbnail: x.thumbnail || null,
+    kind: x.kind || null,
+  }));
+  return c.json({ status: "success", source: "interapi.dev", query: q, filter, count: results.length, results });
+});
+
+// ---- Playlist links: extract the id and try the provider chain ----
+// No provider lists playlist items from a URL today (verified Dec 2026: saveapi
+// rejects playlist URLs with INVALID_URL, YouTube itself consent-walls datacenter
+// IPs). The route still tries, so a provider adding support lights up for free,
+// and it returns the playlist id + a clear hint so the UI can offer search instead.
+app.all("/api/v1/playlist", async (c: any) => {
+  if (!authorized(c)) return unauthorized();
+  const ip = c.req.header("CF-Connecting-IP") || "0.0.0.0";
+  if (!rateLimit(ip, 20, 60, "write")) return jsonError("Rate limit exceeded (20/min)", 429);
+
+  let url = "";
+  if (c.req.method === "POST") {
+    let body: any;
+    try { body = await c.req.json(); } catch { return jsonError("Send JSON: { url }", 400); }
+    url = typeof body?.url === "string" ? body.url.trim() : "";
+  } else {
+    url = new URL(c.req.url).searchParams.get("url") || "";
+  }
+  const listMatch = url.match(/[?&]list=([A-Za-z0-9_-]+)/);
+  if (!listMatch) return jsonError("Not a playlist link (no list= id found)", 400);
+  const playlistId = listMatch[1];
+
+  // provider attempt: a refusal costs ~0.1 credits, success would return items
+  const saveapiKey = (c.env.SAVEAPI_KEY || "").trim();
+  if (saveapiKey) {
+    const r = await apiGet(`https://api.saveapi.org/v1/download?${new URLSearchParams({ url })}`, { Authorization: `Bearer ${saveapiKey}` });
+    const j: any = r.json;
+    if (r.status === 200 && j?.success !== false && Array.isArray(j?.medias) && j.medias.length > 1) {
+      stats.resolves += 1;
+      stats.creditsEstimate += 1.5;
+      recordStat(c, "resolves", "saveapi.org", 1.5);
+      const items = j.medias.filter((m: any) => m?.url).map((m: any) => ({
+        title: m.title || j.meta?.title || null, url: m.url, duration: j.meta?.duration ?? null,
+        thumbnail: j.meta?.thumbnail || null,
+      }));
+      return c.json({ status: "success", source: "saveapi.org", playlist: playlistId, count: items.length, items });
+    }
+  }
+  return c.json({
+    status: "unsupported",
+    playlist: playlistId,
+    message: "No provider lists playlist items from a link yet. Use search instead, or self-host yt-dlp and set UPSTREAM_PLAYLIST_URL.",
+    items: [],
+  }, 200);
 });
 
 app.notFound((c) => jsonError(`No route for ${c.req.method} ${new URL(c.req.url).pathname}`, 404));
 
 export default app;
+
+/* ---- daily credit + failover monitor (cron: 08:00 UTC) ----
+   Reads saveapi's free /v1/me (balance) + /v1/usage (180d history), stores a
+   snapshot in D1, and pings ALERT_WEBHOOK_URL when credits run low or a
+   provider looks broken. Set the webhook with:
+     npx wrangler secret put ALERT_WEBHOOK_URL                              */
+export const scheduled = async (_event: ScheduledEvent, env: any, ctx: ExecutionContext) => {
+    ctx.waitUntil((async () => {
+      const key = (env.SAVEAPI_KEY || "").trim();
+      const min = parseInt(env.ALERT_CREDITS_MIN || "100", 10) || 0;
+      if (!key || !env.video_lab_stats) return;
+
+      const probes: Array<{ ok: boolean; detail: string }> = [];
+      let balance: number | null = null, plan: string | null = null;
+      try {
+        const me = await apiGet("https://api.saveapi.org/v1/me", { Authorization: `Bearer ${key}` });
+        if (me.status === 200 && me.json) {
+          // shape: { key, plan, credits: { balance, ... } } (docs: same numbers as the dashboard)
+          balance = me.json.credits?.balance ?? me.json.credits_remaining ?? me.json.balance ?? null;
+          plan = me.json.plan ?? null;
+          probes.push({ ok: true, detail: `saveapi /v1/me ok (balance=${balance ?? "?"})` });
+        } else {
+          probes.push({ ok: false, detail: `saveapi /v1/me -> HTTP ${me.status}` });
+        }
+      } catch (e: any) {
+        probes.push({ ok: false, detail: `saveapi /v1/me unreachable: ${e?.message ?? "unknown"}` });
+      }
+      let requests180d: number | null = null, billed: number | null = null;
+      try {
+        const usage = await apiGet("https://api.saveapi.org/v1/usage", { Authorization: `Bearer ${key}` });
+        if (usage.status === 200 && usage.json) {
+          const days = Array.isArray(usage.json.days) ? usage.json.days : [];
+          requests180d = days.reduce((a: number, d: any) => a + (d?.requests ?? 0), 0);
+          billed = days.reduce((a: number, d: any) => a + (d?.billed ?? 0), 0);
+          probes.push({ ok: true, detail: `saveapi /v1/usage ok (${requests180d} requests / 180d)` });
+        } else {
+          probes.push({ ok: false, detail: `saveapi /v1/usage -> HTTP ${usage.status}` });
+        }
+      } catch (e: any) {
+        probes.push({ ok: false, detail: `saveapi /v1/usage unreachable: ${e?.message ?? "unknown"}` });
+      }
+
+      try {
+        await ensureStatsTables(env.video_lab_stats);
+        await env.video_lab_stats.prepare(
+          `INSERT INTO credit_snapshots (day, balance, plan, requests_180d, billed, note)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(day) DO UPDATE SET balance = excluded.balance, plan = excluded.plan,
+             requests_180d = excluded.requests_180d, billed = excluded.billed, note = excluded.note`
+        ).bind(todayKey(), balance, plan, requests180d, billed, JSON.stringify(probes)).run();
+      } catch { /* snapshot is best-effort */ }
+
+      const low = min > 0 && balance !== null && balance < min;
+      const broken = probes.some((p) => !p.ok);
+      if ((low || broken) && env.ALERT_WEBHOOK_URL) {
+        const message = low
+          ? `saveapi.org credits low: ${balance} left (threshold ${min})`
+          : `saveapi.org probe failing: ${probes.filter((p) => !p.ok).map((p) => p.detail).join("; ")}`;
+        try {
+          await fetch(env.ALERT_WEBHOOK_URL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              type: low ? "credits_low" : "provider_failing",
+                            message, balance, plan, requests180d, probes, at: new Date().toISOString(),
+            }),
+          });
+        } catch { /* alert delivery is best-effort */ }
+      }
+    })());
+    };

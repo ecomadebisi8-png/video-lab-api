@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.3.0] — 2026-12-18
+
+- **`POST /api/v1/search {q, filter?, limit?}`** — YouTube search via InterAPI (video/music/playlist/channel/live/shorts filters, 1-99 results, 6 credits per call). Powers multi-select downloads from the picker UI
+- **`POST /api/v1/playlist {url}`** — extracts the `list=` id and tries the provider chain. Honest current state: no provider lists playlist items from a URL (saveapi rejects with INVALID_URL, YouTube consent-walls datacenter IPs), so it returns `unsupported` with a clear hint; a provider adding support lights this up for free. Real playlist downloads: self-host yt-dlp and set `UPSTREAM_PLAYLIST_URL` (planned)
+- **Build cache**: a created YouTube rendition is cached until its tunnel link expires, so preview + download and quick retries cost ONE build, not one per click (second call returns `cached: true`)
+- **Durable stats**: `GET /api/v1/stats` now includes 14 days of D1 rollups (`daily[]`: resolves, creates, cache hits, credits estimate, per-provider map) on top of the live counters
+- **Credit monitor**: daily cron (08:00 UTC) reads saveapi's free `/v1/me` + `/v1/usage`, stores a snapshot in D1 (`credit_snapshots`), and POSTs `ALERT_WEBHOOK_URL` when the balance drops below `ALERT_CREDITS_MIN` (default 100) or a provider probe fails. Set the webhook with `wrangler secret put ALERT_WEBHOOK_URL`
+- **Provider choice**: `resolve`/`create` accept `provider: "saveapi" | "interapi" | "saverapi"` to force a provider (failover still applies after it)
+- **Retry with backoff**: transient 429/5xx from a provider retries (1.2s, 2.4s) before failing over, so a rate-limit blip no longer surfaces as an error
+- Fixed: the rate limiter used one shared per-IP counter for every route, so after 20 requests in a minute ALL routes (even the 30/min resolve) 429'd. Buckets are now per route family
+- Fixed: search validated the query after consuming the daily quota; validation errors no longer count against it
+- `tests/test-v1.mjs` — 59 live checks: search results/guards, playlist id extraction + honest state, build-cache reuse and expiry identity, D1 daily rollups, version
+
 ## [1.2.0] — 2026-12-16
 
 - **Credit-saver cache**: resolve results are cached in the Workers Cache API for 30 minutes. The same URL twice in half an hour costs ZERO provider credits (second answer carries `cached: true` + an `X-VL-Cache: hit` header). Direct links expire upstream, so media bytes are never cached, only metadata

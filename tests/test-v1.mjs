@@ -156,7 +156,7 @@ if (tunnel) {
 {
   const r = await fetch(BASE + "/api/v1/health");
   const j = await r.json();
-  ok("health reports 1.2.0", j.version === "1.2.0", j.version);
+  ok("health reports a sane version string", /^1\.\d+\.\d+$/.test(j.version || ""), j.version);
   ok("uptime is seconds, not 1970", typeof j.uptime_seconds === "number" && j.uptime_seconds >= 0 && j.uptime_seconds < 86400, `uptime=${j.uptime_seconds}s`);
 }
 
@@ -195,6 +195,62 @@ if (tunnel) {
   const j = await r.json();
   ok("stats 200 with counters", r.status === 200 && typeof j.resolves === "number" && typeof j.cacheHits === "number", `resolves=${j.resolves} hits=${j.cacheHits} credits≈${j.creditsEstimate}`);
   ok("stats reports the cache ttl", j.cache_ttl_seconds === 1800);
+}
+
+// 16. v1.3.0: version
+{
+  const r = await fetch(BASE + "/api/v1/health");
+  const j = await r.json();
+  ok("health reports 1.3.0", j.version === "1.3.0", j.version);
+}
+
+// 17. v1.3.0: YouTube search (InterAPI) — powers multi-select downloads
+{
+  const r = await fetch(BASE + "/api/v1/search", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ q: "chelsea fc", filter: "video", limit: 5 }),
+  });
+  const j = await r.json();
+  ok("search 200 with results", r.status === 200 && Array.isArray(j.results) && j.results.length > 0, `count=${j.count}`);
+  ok("search results carry titles + ids + thumbnails", j.results.every((x) => x.title && x.id), JSON.stringify(j.results[0] || {}).slice(0, 100));
+  const bad = await fetch(BASE + "/api/v1/search", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ q: "" }) });
+  ok("search rejects empty query", bad.status === 400);
+}
+
+// 18. v1.3.0: playlist links — honest unsupported state with the playlist id
+{
+  const r = await fetch(BASE + "/api/v1/playlist", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: "https://www.youtube.com/playlist?list=PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI" }),
+  });
+  const j = await r.json();
+  ok("playlist extracts the id", j.playlist === "PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI", j.playlist);
+  ok("playlist answers honestly (unsupported or items)", j.status === "unsupported" || Array.isArray(j.items), j.status);
+  const bad = await fetch(BASE + "/api/v1/playlist", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ" }),
+  });
+  ok("playlist rejects non-playlist links", bad.status === 400);
+}
+
+// 19. v1.3.0: build cache — the second create for the same url+quality is free
+{
+  const body = JSON.stringify({ url: "https://youtu.be/dQw4w9WgXcQ", quality: "144p" });
+  const first = await (await fetch(BASE + "/api/v1/create", { method: "POST", headers: { "Content-Type": "application/json" }, body })).json();
+  const second = await (await fetch(BASE + "/api/v1/create", { method: "POST", headers: { "Content-Type": "application/json" }, body })).json();
+  ok("create still returns a tunnel link", typeof first.url === "string" && first.url.startsWith("http"));
+  ok("the repeat create is served from the build cache", second.cached === true, `first=${first.cached} second=${second.cached}`);
+  ok("the cached build keeps the same expiry", first.expires === second.expires, `${first.expires} vs ${second.expires}`);
+}
+
+// 20. v1.3.0: stats carries the D1 daily rollups
+{
+  const r = await fetch(BASE + "/api/v1/stats");
+  const j = await r.json();
+  ok("stats 200 with a daily array", r.status === 200 && Array.isArray(j.daily), `daily=${(j.daily || []).length} rows`);
+  ok("today's row records activity", (j.daily || []).some((d) => d.day === new Date().toISOString().slice(0, 10) && d.creates >= 1), JSON.stringify((j.daily || [])[0] || {}));
 }
 
 console.log(`\n${pass}/${pass + fail} tests passed`);
