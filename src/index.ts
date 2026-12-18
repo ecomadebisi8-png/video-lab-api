@@ -12,7 +12,7 @@
 import { Hono } from "hono";
 
 const app = new Hono();
-const VERSION = "1.3.0";
+const VERSION = "1.4.0";
 // Workers freezes the clock during module evaluation (top-level Date.now() == 0),
 // so the boot timestamp is captured lazily on the first request instead.
 let startedMs = 0;
@@ -25,7 +25,7 @@ function uptimeSeconds(): number {
 const CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, X-API-Key, Range",
+  "Access-Control-Allow-Headers": "Content-Type, X-API-Key, Range, Authorization",
   "Access-Control-Max-Age": "86400",
 };
 
@@ -34,6 +34,23 @@ app.use("*", async (c, next) => {
   for (const [k, v] of Object.entries(CORS_HEADERS)) c.res.headers.set(k, v);
 });
 app.options("*", (c) => new Response(null, { status: 204, headers: CORS_HEADERS }));
+
+/* ---- request log: every /api/v1 call lands in D1 (ip, route, engine, provider, timing) ---- */
+app.use("/api/v1/*", async (c: any, next: any) => {
+  const started = Date.now();
+  const route = new URL(c.req.url).pathname;
+  await next();
+  try {
+    logRequest(c, {
+      route,
+      platform: c.get("vl_platform") || null,
+      provider: c.get("vl_provider") || null,
+      ok: c.res.status < 400,
+      code: c.res.status,
+      ms: Date.now() - started,
+    });
+  } catch { /* never break a response for logging */ }
+});
 
 // ---- optional API key gate (open by default until API_KEYS is set) ----
 function authorized(c: any): boolean {
@@ -467,8 +484,56 @@ async function ensureStatsTables(db: any) {
       billed INTEGER,
       note TEXT
     )`).run();
+    // one row per /api/v1 request: the admin log (30-day retention, cleaned by cron)
+    await db.prepare(`CREATE TABLE IF NOT EXISTS request_log (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ts INTEGER NOT NULL,
+      day TEXT NOT NULL,
+      ip TEXT,
+      route TEXT,
+      platform TEXT,
+      provider TEXT,
+      ok INTEGER DEFAULT 1,
+      code INTEGER,
+      ms INTEGER
+    )`).run();
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_request_log_day ON request_log(day)`).run();
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_request_log_route ON request_log(route)`).run();
+    await db.prepare(`CREATE INDEX IF NOT EXISTS idx_request_log_ip ON request_log(ip)`).run();
     statsTablesReady = true;
   } catch { /* D1 unavailable — in-memory stats still answer */ }
+}
+
+// fire-and-forget row into the request log (never slows the response)
+function logRequest(c: any, info: { route: string; platform?: string | null; provider?: string | null; ok: boolean; code: number; ms: number }) {
+  const db = c?.env?.video_lab_stats;
+  if (!db) return;
+  const ip = c.req.header("CF-Connecting-IP") || c.req.header("X-Forwarded-For") || "unknown";
+  const run = (async () => {
+    try {
+      await ensureStatsTables(db);
+      await db.prepare(
+        `INSERT INTO request_log (ts, day, ip, route, platform, provider, ok, code, ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(
+        Math.floor(Date.now() / 1000), todayKey(), ip, info.route,
+        info.platform || null, info.provider || null, info.ok ? 1 : 0, info.code, info.ms
+      ).run();
+    } catch { /* logging is best-effort */ }
+  })();
+  try { c.executionCtx?.waitUntil?.(run); } catch { /* ctx-less calls just skip D1 */ }
+}
+
+// admin auth: bearer token set on the worker (wrangler secret put ADMIN_TOKEN)
+function isAdmin(c: any): boolean {
+  const h = c.req.header("Authorization") || "";
+  const expected = (c.env?.ADMIN_TOKEN || "").trim();
+  if (!expected || !h.startsWith("Bearer ")) return false;
+  const got = h.slice(7).trim();
+  if (got.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= got.charCodeAt(i) ^ expected.charCodeAt(i);
+  return diff === 0;
 }
 
 function todayKey(): string {
@@ -568,6 +633,7 @@ async function resolveHandler(c: any) {
   }
 
   const platform = detectPlatform(url);
+  try { if (platform) c.set("vl_platform", platform); } catch { /* ctx-less test calls */ }
   if (!platform) return jsonError("Unsupported link. Known platforms: YouTube, TikTok, Instagram, Facebook, X, Pinterest, Likee, Snapchat, Threads, VK, OK, RuTube, 9GAG, Reddit, Twitch.", 400);
 
   // credit saver: a fresh cached answer skips the provider chain entirely
@@ -607,6 +673,7 @@ async function resolveHandler(c: any) {
         stats.creditsEstimate += creditCost;
         recordStat(c, "resolves", resolved.source, creditCost);
         const payload = { ...resolved, cached: false };
+      try { c.set("vl_provider", resolved.source); } catch { /* ctx-less test calls */ }
       const response = c.json(payload);
       // store it for the next caller (never cache failures or incomplete answers)
       try {
@@ -679,6 +746,7 @@ app.post("/api/v1/create", async (c: any) => {
   const key = (c.env.SAVEAPI_KEY || "").trim();
   if (!key) return jsonError("SAVEAPI_KEY is not configured on this worker (needed for /create)", 503);
   if (detectPlatform(url) !== "youtube") return jsonError("/create currently builds YouTube renditions only (quality picker from /resolve)", 400);
+  try { c.set("vl_platform", "youtube"); c.set("vl_provider", "saveapi.org"); } catch { /* ctx-less test calls */ }
 
   // build cache: reuse an unexpired tunnel link instead of re-buying the video
   const bkey = await buildCacheKey(url, quality);
@@ -766,6 +834,7 @@ app.all("/api/v1/search", async (c: any) => {
   stats.resolves += 1;
   stats.creditsEstimate += 6; // interapi search is 6 credits per successful response
   recordStat(c, "resolves", "interapi.dev", 6);
+  try { c.set("vl_platform", "youtube"); c.set("vl_provider", "interapi.dev"); } catch { /* ctx-less test calls */ }
   const results = (r.json.results || []).map((x: any) => ({
     id: x.id || null,
     title: x.title || null,
@@ -824,6 +893,83 @@ app.all("/api/v1/playlist", async (c: any) => {
   }, 200);
 });
 
+/* ---- admin: read the request log (bearer token from `wrangler secret put ADMIN_TOKEN`) ---- */
+app.get("/api/v1/admin/summary", async (c: any) => {
+  if (!isAdmin(c)) return unauthorized();
+  const days = Math.max(1, Math.min(90, parseInt(new URL(c.req.url).searchParams.get("days") || "7", 10) || 7));
+  const db = c.env.video_lab_stats;
+  if (!db) return jsonError("D1 not configured on this worker", 503);
+  await ensureStatsTables(db);
+  const since = new Date(Date.now() - days * 86400_000).toISOString().slice(0, 10);
+  const [byRoute, byPlatform, byDay, topIps, totalsRow] = await Promise.all([
+    db.prepare(`SELECT route, COUNT(*) n, SUM(ok) ok_n, ROUND(AVG(ms)) avg_ms FROM request_log WHERE day >= ? GROUP BY route ORDER BY n DESC`).bind(since).all(),
+    db.prepare(`SELECT platform, COUNT(*) n FROM request_log WHERE day >= ? AND platform IS NOT NULL GROUP BY platform ORDER BY n DESC`).bind(since).all(),
+    db.prepare(`SELECT day, COUNT(*) n, SUM(ok) ok_n FROM request_log WHERE day >= ? GROUP BY day ORDER BY day DESC`).bind(since).all(),
+    db.prepare(`SELECT ip, COUNT(*) n, SUM(ok) ok_n FROM request_log WHERE day >= ? GROUP BY ip ORDER BY n DESC LIMIT 25`).bind(since).all(),
+    db.prepare(`SELECT COUNT(*) n, COUNT(DISTINCT ip) ips, SUM(ok) ok_n, SUM(code >= 400) err_n FROM request_log WHERE day >= ?`).bind(since).first(),
+  ]);
+  const daily: any = await db.prepare(`SELECT day, resolves, creates, cache_hits, credits_est, by_provider FROM daily_stats WHERE day >= ? ORDER BY day DESC`).bind(since).all();
+  return c.json({
+    status: "ok",
+    window_days: days,
+    totals: {
+      requests: totalsRow?.n ?? 0,
+      unique_ips: totalsRow?.ips ?? 0,
+      ok: totalsRow?.ok_n ?? 0,
+      errors: totalsRow?.err_n ?? 0,
+    },
+    by_route: (byRoute.results || []).map((r: any) => ({ route: r.route, requests: r.n, ok: r.ok_n, avg_ms: r.avg_ms })),
+    by_platform: (byPlatform.results || []).map((r: any) => ({ platform: r.platform, requests: r.n })),
+    by_day: (byDay.results || []).map((r: any) => ({ day: r.day, requests: r.n, ok: r.ok_n })),
+    top_ips: (topIps.results || []).map((r: any) => ({ ip: r.ip, requests: r.n, ok: r.ok_n })),
+    daily_rollups: (daily.results || []).map((r: any) => ({ ...r, by_provider: r.by_provider ? JSON.parse(r.by_provider) : {} })),
+  });
+});
+
+app.get("/api/v1/admin/logs", async (c: any) => {
+  if (!isAdmin(c)) return unauthorized();
+  const db = c.env.video_lab_stats;
+  if (!db) return jsonError("D1 not configured on this worker", 503);
+  await ensureStatsTables(db);
+  const q = new URL(c.req.url).searchParams;
+  const limit = Math.max(1, Math.min(500, parseInt(q.get("limit") || "100", 10) || 100));
+  const route = q.get("route") || "";
+  const platform = q.get("platform") || "";
+  const ip = q.get("ip") || "";
+  const onlyErrors = q.get("ok") === "0";
+  const conds: string[] = [];
+  const binds: any[] = [];
+  if (route) { conds.push("route = ?"); binds.push(route); }
+  if (platform) { conds.push("platform = ?"); binds.push(platform); }
+  if (ip) { conds.push("ip = ?"); binds.push(ip); }
+  if (onlyErrors) conds.push("ok = 0");
+  const where = conds.length ? "WHERE " + conds.join(" AND ") : "";
+  const rows: any = await db.prepare(
+    `SELECT id, ts, day, ip, route, platform, provider, ok, code, ms FROM request_log ${where} ORDER BY id DESC LIMIT ?`
+  ).bind(...binds, limit).all();
+  return c.json({
+    status: "ok",
+    count: (rows.results || []).length,
+    logs: (rows.results || []).map((r: any) => ({
+      id: r.id, at: new Date(r.ts * 1000).toISOString(), day: r.day,
+      ip: r.ip, route: r.route, platform: r.platform, provider: r.provider,
+      ok: !!r.ok, code: r.code, ms: r.ms,
+    })),
+  });
+});
+
+// verify a token without pulling the whole log (the admin page calls this first)
+app.post("/api/v1/admin/login", async (c: any) => {
+  let body: any = {};
+  try { body = await c.req.json(); } catch { /* empty body — fall back to the header */ }
+  const fromHeader = (c.req.header("Authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  const token = (typeof body?.token === "string" ? body.token : "") || fromHeader;
+  const expected = (c.env.ADMIN_TOKEN || "").trim();
+  if (!expected) return jsonError("ADMIN_TOKEN is not configured on this worker", 503);
+  if (token !== expected) return jsonError("Invalid admin token", 401);
+  return c.json({ status: "ok", admin: true });
+});
+
 app.notFound((c) => jsonError(`No route for ${c.req.method} ${new URL(c.req.url).pathname}`, 404));
 
 export default app;
@@ -877,6 +1023,9 @@ export const scheduled = async (_event: ScheduledEvent, env: any, ctx: Execution
            ON CONFLICT(day) DO UPDATE SET balance = excluded.balance, plan = excluded.plan,
              requests_180d = excluded.requests_180d, billed = excluded.billed, note = excluded.note`
         ).bind(todayKey(), balance, plan, requests180d, billed, JSON.stringify(probes)).run();
+        // request-log retention: keep 30 days (the admin history page reads this)
+        const cutoff = new Date(Date.now() - 30 * 86400_000).toISOString().slice(0, 10);
+        await env.video_lab_stats.prepare("DELETE FROM request_log WHERE day < ?").bind(cutoff).run();
       } catch { /* snapshot is best-effort */ }
 
       const low = min > 0 && balance !== null && balance < min;

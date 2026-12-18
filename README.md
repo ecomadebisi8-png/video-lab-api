@@ -21,6 +21,11 @@ Built by Temiloluwa. Hono + TypeScript on Cloudflare Workers. Stateless, zero pa
 | `/api/v1/resolve` | POST or GET | `{url}` → provider router: detects the platform, resolves it, returns one normalized shape (title, thumbnail, duration, `formats` picker, `needsCreate` for YouTube). Cached 30 min: repeats carry `cached: true` and cost zero credits |
 | `/api/v1/create` | POST | `{url, quality}` → builds one YouTube rendition (saveapi.org), returns a signed tunnel link + filename |
 | `/api/v1/stats` | GET | Live in-isolate counters + 14 days of D1 rollups + the latest credit snapshot |
+| `/api/v1/admin/login` | POST | `{token}` — verifies the admin token |
+| `/api/v1/admin/summary` | GET | Bearer `ADMIN_TOKEN`. Per-engine usage, per-route counts + avg ms, top IPs, daily credit rollups |
+| `/api/v1/admin/logs` | GET | Bearer `ADMIN_TOKEN`. The request log with filters (`route`, `platform`, `ip`, `ok=0`) |
+
+Every `/api/v1/*` request is logged (ip, route, engine, provider, code, ms) with 30-day retention. Read it in the browser at `/video-lab/admin.html`.
 
 `resolve` response shape (normalized, all providers):
 

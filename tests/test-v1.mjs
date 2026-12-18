@@ -201,7 +201,7 @@ if (tunnel) {
 {
   const r = await fetch(BASE + "/api/v1/health");
   const j = await r.json();
-  ok("health reports 1.3.0", j.version === "1.3.0", j.version);
+  ok("health reports 1.4.0", j.version === "1.4.0", j.version);
 }
 
 // 17. v1.3.0: YouTube search (InterAPI) — powers multi-select downloads
@@ -251,6 +251,32 @@ if (tunnel) {
   const j = await r.json();
   ok("stats 200 with a daily array", r.status === 200 && Array.isArray(j.daily), `daily=${(j.daily || []).length} rows`);
   ok("today's row records activity", (j.daily || []).some((d) => d.day === new Date().toISOString().slice(0, 10) && d.creates >= 1), JSON.stringify((j.daily || [])[0] || {}));
+}
+
+// 21. v1.4.0: request log + admin routes (bearer ADMIN_TOKEN)
+{
+  const token = process.env.ADMIN_TOKEN || "";
+  if (!token) {
+    ok("admin suite skipped — ADMIN_TOKEN env not set (set it to test)", true, "no token");
+  } else {
+    const noAuth = await fetch(BASE + "/api/v1/admin/summary");
+    ok("admin rejects requests with no token", noAuth.status === 401, `status ${noAuth.status}`);
+    const bad = await fetch(BASE + "/api/v1/admin/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token: "definitely-wrong" }) });
+    ok("admin login rejects a wrong token", bad.status === 401, `status ${bad.status}`);
+    const good = await fetch(BASE + "/api/v1/admin/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token }) });
+    ok("admin login accepts the real token", good.status === 200, `status ${good.status}`);
+    // make one logged request, then confirm it appears in the log
+    await fetch(BASE + "/api/v1/resolve", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ url: "https://youtu.be/dQw4w9WgXcQ" }) });
+    await new Promise((r) => setTimeout(r, 2500));
+    const sum = await (await fetch(BASE + "/api/v1/admin/summary?days=3", { headers: { Authorization: `Bearer ${token}` } })).json();
+    ok("summary totals requests", typeof sum.totals?.requests === "number" && sum.totals.requests > 0, `requests=${sum.totals?.requests} ips=${sum.totals?.unique_ips}`);
+    ok("summary counts routes and engines", Array.isArray(sum.by_route) && sum.by_route.some((r) => r.route === "/api/v1/resolve"), JSON.stringify(sum.by_route.map((r) => r.route)));
+    ok("summary lists top IPs", Array.isArray(sum.top_ips) && sum.top_ips.length > 0, (sum.top_ips[0] || {}).ip);
+    const logs = await (await fetch(BASE + "/api/v1/admin/logs?limit=20", { headers: { Authorization: `Bearer ${token}` } })).json();
+    ok("logs list recent rows with ip/route/platform/ms", Array.isArray(logs.logs) && logs.logs.length > 0 && "ip" in logs.logs[0] && "ms" in logs.logs[0], `count=${logs.count}`);
+    const onlyYt = await (await fetch(BASE + "/api/v1/admin/logs?platform=youtube&limit=5", { headers: { Authorization: `Bearer ${token}` } })).json();
+    ok("log filter by platform works", (onlyYt.logs || []).every((l) => l.platform === "youtube"), `filtered=${onlyYt.logs?.length}`);
+  }
 }
 
 console.log(`\n${pass}/${pass + fail} tests passed`);

@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.4.0] — 2026-12-18
+
+- **Request log**: every `/api/v1/*` call writes a D1 row (`request_log`: ts, day, ip, route, platform/engine, provider, ok, HTTP code, ms). Fire-and-forget via `waitUntil`, so it never slows a response. 30-day retention, cleaned by the daily cron
+- **Admin routes** (bearer token from `wrangler secret put ADMIN_TOKEN`):
+  - `POST /api/v1/admin/login {token}` — verifies a token
+  - `GET /api/v1/admin/summary?days=7` — totals (requests, unique IPs, ok/failures), **which engine people use** (per-platform), **every route hit on the worker** (count, ok, avg ms), top IPs, and the daily credit rollups
+  - `GET /api/v1/admin/logs?limit=&route=&platform=&ip=&ok=0` — the raw rows with filters (failures only included)
+- **Admin page** on the frontend (`/video-lab/admin.html`): token gate (sessionStorage only), stat cards, engine/route/IP tables, and the filterable log. Linked in the nav on every page
+- CORS: `Authorization` added to `Access-Control-Allow-Headers` (the admin page sends a bearer token, which triggers a preflight the old list blocked)
+- Fixed: `admin.js` referenced the closure-private `API_ORIGIN` (ReferenceError on unlock); `VL.api.origin()` is now public
+- `tests/test-v1.mjs` — 67 live checks (all new admin/log tests run when `ADMIN_TOKEN` is exported; skipped cleanly otherwise)
+
 ## [1.3.0] — 2026-12-18
 
 - **`POST /api/v1/search {q, filter?, limit?}`** — YouTube search via InterAPI (video/music/playlist/channel/live/shorts filters, 1-99 results, 6 credits per call). Powers multi-select downloads from the picker UI
